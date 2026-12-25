@@ -6,7 +6,7 @@
     {
       "name": "todo-flow",
       "source": "./plugins/todo-flow",
-      "description": "TODO workflow with ko/en plans, one branch and worktree per item, and a base-branch guard"
+      "description": "TODO workflow with ko/en plans, one branch and worktree per item, independent review, browser check, and a base-branch guard"
     }
   ]
 }

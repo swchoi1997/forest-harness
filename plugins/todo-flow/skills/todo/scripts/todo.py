@@ -2,7 +2,9 @@
 """Mechanical steps of the todo-flow skill. Python 3.9+, stdlib only."""
 import argparse
 import datetime
+import filecmp
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,6 +16,10 @@ STATUSES = ["대기", "계획 확인 중", "진행 중", "확인 대기", "배�
 SIZES = ["작음", "보통", "큼"]
 # Ignored folders that a setup command recreates. Any other ignored file needs the user's yes.
 REGENERABLE = {"node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+SCREEN = {"있음": "yes", "없음": "no"}
+# Written by the implementing agent, so an independent reviewer does not get them.
+IMPLEMENTATION_STORY = ("Progress log", "Result")
+CHECK_OUTPUT_LINES = 200
 COLUMNS = ["number", "title", "size", "status", "repos", "branch", "next"]
 
 
@@ -110,6 +116,28 @@ class Project:
     def set_status(self, folder, status):
         self.set_header(folder, "Status", "상태", status)
 
+    def set_screen(self, folder, answer):
+        """Write the screen header; adds the line to a plan made before it existed."""
+        for name, key, above, value in (("plan.en.md", "Screen", "Branch", SCREEN[answer]),
+                                        ("plan.ko.md", "화면 변경", "브랜치", answer)):
+            path = folder / name
+            if path.exists():
+                head, mark, body = path.read_text(encoding="utf-8").partition("\n## ")
+                line = f"{key}: {value}"
+                head, found = re.subn(rf"^{key}:.*$", line, head, count=1, flags=re.M)
+                if not found:
+                    head, found = re.subn(rf"^{above}:.*$", lambda m: f"{m.group()}\n{line}", head, count=1, flags=re.M)
+                if not found:
+                    raise Stop(f"{path} 앞부분에 '{above}:' 줄이 없습니다.")
+                path.write_text(head + mark + body, encoding="utf-8")
+
+    def screen(self, folder):
+        """'yes', 'no', or None while undecided."""
+        path = folder / "plan.en.md"
+        head = path.read_text(encoding="utf-8").partition("\n## ")[0] if path.exists() else ""
+        m = re.search(r"^Screen:[ \t]*(yes|no)[ \t]*$", head, re.M)
+        return m and m.group(1)
+
     # --- git -------------------------------------------------------------
     def item_repos(self, row):
         names = [n.strip() for n in row["repos"].split(",") if n.strip() not in ("", "-")]
@@ -132,6 +160,18 @@ class Project:
         base = self.root / Path(self.config["worktreeRoot"]).expanduser()
         return base.resolve() / self.config["project"] / folder.name / repo["name"]
 
+    def copies(self, repo):
+        """{relative path: original} of the git-ignored files that worktrees of this repo need."""
+        listed, out = repo.get("copy") or [], {}
+        if not isinstance(listed, list):
+            raise Stop(f"{repo['name']}: config.json 의 copy 는 목록이어야 합니다.")
+        for rel in listed:
+            path = Path(rel) if isinstance(rel, str) else Path()
+            if not path.parts or path.is_absolute() or {"..", ".git"} & set(path.parts):
+                raise Stop(f"{repo['name']}: copy 에는 저장소 안의 파일 경로만 쓸 수 있습니다: {rel!r}")
+            out[path.as_posix()] = self.repo_path(repo) / path
+        return out
+
     def branch(self, folder):
         return self.config["branchPrefix"] + folder.name
 
@@ -145,6 +185,7 @@ class Project:
 
     def archive(self, number, folder, row, result, note):
         self.set_status(folder, result)
+        shutil.rmtree(folder / "review", ignore_errors=True)  # `review` can rebuild it from the branch
         shutil.move(str(folder), str(self.todo / "done" / folder.name))
         with (self.todo / "HISTORY.md").open("a", encoding="utf-8") as f:
             f.write(f"| {number} | {row['title']} | {result} | {datetime.date.today()} | {note} |\n")
@@ -206,7 +247,7 @@ def cmd_init(root, a):
             raise Stop(f"git 저장소의 최상위 폴더가 아닙니다: {path}")
         name = project if path == root else path.name
         repos.append({"name": name, "path": rel, "baseBranch": detect_base(path, name, bases.pop(name, None)),
-                      "setup": [], "verify": []})
+                      "copy": [], "setup": [], "verify": [], "screen": None})
     if len({r["name"] for r in repos}) != len(repos):
         raise Stop("저장소 폴더 이름이 겹칩니다.")
     if bases:
@@ -229,7 +270,7 @@ def cmd_init(root, a):
     print(f"만들었습니다: {todo}")
     for r in repos:
         print(f"{r['name']}: 기준 브랜치 {r['baseBranch']}")
-    print("기준 브랜치가 맞는지 확인하고(baseBranch), config.json 의 setup, verify 명령을 채우세요.")
+    print("기준 브랜치가 맞는지 확인하고(baseBranch), config.json 의 copy, setup, verify, screen 을 채우세요.")
 
 
 def cmd_add(p, a):
@@ -259,7 +300,11 @@ def cmd_set(p, a):
         row["repos"] = p.repo_cell(a.repo)
     if a.next is not None:
         row["next"] = clean_cell(a.next) or "-"
+    if a.screen:
+        p.set_screen(folder, a.screen)
     if a.status:
+        if a.status == "확인 대기":
+            check_ready(p, number, folder, row, a.screen_unchecked)
         row["status"] = a.status
     p.write_row(number, row)
     if a.status:
@@ -268,6 +313,56 @@ def cmd_set(p, a):
         p.set_header(folder, "Repos", "저장소", row["repos"])
         p.set_header(folder, "Branch", "브랜치", p.branch(folder))
     print(f"{number}: {row['status']} / {row['repos']} / {row['next']}")
+
+
+def sections(text):
+    """[heading, lines] of each part of a plan. A '## ' inside a code block is not a heading."""
+    out, fenced = [["", []]], False
+    for line in text.splitlines():
+        if re.match(r"\s*(```|~~~)", line):
+            fenced = not fenced
+        elif line.startswith("## ") and not fenced:
+            out.append([line[3:].strip(), []])
+        out[-1][1].append(line)
+    if fenced:
+        raise Stop("plan.en.md 에 닫히지 않은 코드 블록이 있습니다.")
+    return out
+
+
+def result_entry(folder, key):
+    """Text after '- <key>:' in the Result section, up to the next top-level bullet."""
+    text = (folder / "plan.en.md").read_text(encoding="utf-8")
+    result = "\n".join(line for heading, lines in sections(text) if heading == "Result" for line in lines[1:])
+    m = re.search(rf"^- {key}:(.*?)(?=^- |\Z)", result, re.M | re.S)
+    return m.group(1).strip() if m else ""
+
+
+def check_ready(p, number, folder, row, screen_unchecked):
+    """Stop when a step before 확인 대기 was forgotten. It cannot tell whether a written line is true."""
+    if row["status"] not in ("진행 중", "확인 대기"):
+        raise Stop(f"'진행 중'인 항목만 '확인 대기'로 바꿀 수 있습니다 (지금: {row['status']}).")
+    todo, screen = [], p.screen(folder)
+    if row["size"] != "작음":
+        record = folder / "review" / "commits.json"
+        built = json.loads(record.read_text(encoding="utf-8")) if record.exists() else None
+        tips = {r["name"]: git(p.repo_path(r), "rev-parse", "--verify", "--quiet", "refs/heads/" + p.branch(folder),
+                               check=False) for r in p.item_repos(row)}
+        if built != tips:
+            todo.append(f"지금 커밋으로 만든 검토 자료가 없습니다. review {number} 를 실행하세요.")
+        if not result_entry(folder, "Review"):
+            todo.append("독립 검토 결과를 plan.en.md 의 Result 에 있는 'Review:' 에 적으세요.")
+    if screen is None:
+        todo.append(f"화면이 바뀌는지 정하세요: set {number} --screen 있음|없음")
+    elif screen == "yes":
+        entry = result_entry(folder, "Screen check")
+        if not entry:
+            todo.append("브라우저로 확인한 내용을 plan.en.md 의 Result 에 있는 'Screen check:' 에 적으세요. "
+                        "못 했으면 'not checked - 이유' 로 적으세요.")
+        elif entry.lower().startswith("not checked") and not screen_unchecked:
+            todo.append("화면을 확인하지 못했습니다. 사용자에게 이유를 알리고, 직접 확인하겠다고 할 때만 "
+                        "--screen-unchecked 를 쓰세요.")
+    if todo:
+        raise Stop("아직 '확인 대기'로 바꿀 수 없습니다.\n" + "\n".join("  - " + x for x in todo))
 
 
 def check_free(repo, path, target, branch):
@@ -298,6 +393,18 @@ def undo_start(branch, tried):
     return left
 
 
+def copy_local(target, copies):
+    """Copy git-ignored files into a new worktree. Refuses any file that git could commit."""
+    for rel, original in copies.items():
+        copy = target / rel
+        if git(target, "check-ignore", "--quiet", "--", rel, check=False) is None:
+            raise Stop(f"git이 무시하는 파일이 아니라서 복사하면 커밋될 수 있습니다: {rel}")
+        if target not in copy.resolve().parents:
+            raise Stop(f"작업 폴더 밖을 가리키는 경로입니다: {rel}")
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(str(original), str(copy))
+
+
 def cmd_start(p, a):
     number, folder, row = p.item(a.number)
     if row["status"] != "계획 확인 중":
@@ -305,6 +412,13 @@ def cmd_start(p, a):
     branch, plan, repos = p.branch(folder), [], p.item_repos(row)
     if not repos:
         raise Stop(f"저장소가 정해지지 않은 항목입니다. set {number} --repo <이름> 으로 먼저 정하세요.")
+    if p.screen(folder) is None:
+        raise Stop(f"화면이 바뀌는 일인지 먼저 정하세요: set {number} --screen 있음|없음")
+    copies = {repo["name"]: p.copies(repo) for repo in repos}
+    missing = [f"  {name}:{rel}" for name, files in copies.items() for rel, x in files.items() if not x.is_file()]
+    if missing:
+        raise Stop("config.json 의 copy 에 적힌 파일이 원래 저장소에 없습니다. 아무것도 만들지 않았습니다.\n"
+                   + "\n".join(missing))
     for repo in repos:
         path, target = p.repo_path(repo), p.worktree(folder, repo)
         base = p.base_ref(repo)
@@ -318,6 +432,7 @@ def cmd_start(p, a):
             tried.append((path, target, tip, [d for d in target.parents if not d.exists()]))
             target.parent.mkdir(parents=True, exist_ok=True)
             git(path, "worktree", "add", "--quiet", "--no-track", "-b", branch, str(target), tip)
+            copy_local(target, copies[repo["name"]])
     except (Stop, OSError, KeyboardInterrupt) as e:
         left = undo_start(branch, tried)
         raise Stop(f"{e}\n" + ("되돌리지 못하고 남은 것이 있습니다:\n" + "\n".join("  " + x for x in left) if left
@@ -328,6 +443,8 @@ def cmd_start(p, a):
     failed = []
     for repo, _, target, base, _ in plan:
         print(f"{repo['name']}: {target} ({branch} <- {base})", flush=True)
+        if copies[repo["name"]]:
+            print(f"  복사한 파일: {', '.join(copies[repo['name']])}", flush=True)
         for command in repo.get("setup", []):
             if subprocess.run(command, shell=True, cwd=str(target)).returncode:
                 failed.append(f"{repo['name']}: {command}")
@@ -336,11 +453,107 @@ def cmd_start(p, a):
         raise Stop("작업 폴더는 만들었지만 준비 명령이 실패했습니다. 작업 폴더에서 직접 해결하세요.\n" + "\n".join(failed))
 
 
-def ignored_files(target):
-    """Git-ignored paths in a worktree that nothing can bring back once it is removed."""
+def changed_copy(target, copy, original):
+    """Why a copied file cannot go without asking, or None when the original still has the same content."""
+    if not original.is_file() or target in original.resolve().parents:
+        return "원본 없음"
+    try:
+        return None if filecmp.cmp(str(copy), str(original), shallow=False) else "원본과 다름"
+    except OSError:
+        return "원본과 비교할 수 없음"
+
+
+def files_under(target, folder):
+    """Every file below an ignored folder, without the regenerable ones."""
+    for parent, folders, files in os.walk(str(target / folder)):
+        links = [d for d in folders if os.path.islink(os.path.join(parent, d))]
+        folders[:] = [d for d in folders if d not in REGENERABLE]
+        for name in files + links:
+            yield (Path(parent) / name).relative_to(target).as_posix()
+
+
+def ignored_files(target, copies):
+    """(path, note) of git-ignored files that nothing can bring back once the worktree is removed."""
+    out = []
+    for rel, original in copies.items():
+        copy = target / rel
+        if os.path.lexists(copy) and git(target, "check-ignore", "--quiet", "--", rel, check=False) is not None:
+            why = changed_copy(target, copy, original)
+            if why:
+                out.append((rel, f" [{why}]"))
     entries = git(target, "status", "--porcelain", "-z", "--ignored", "--untracked-files=normal").split("\0")
-    paths = [e[3:] for e in entries if e.startswith("!! ")]
-    return [x for x in paths if x.rstrip("/").rsplit("/", 1)[-1] not in REGENERABLE]
+    for path in (e[3:] for e in entries if e.startswith("!! ")):
+        if path.rstrip("/").rsplit("/", 1)[-1] in REGENERABLE:
+            continue
+        # git names only the folder when all of it is ignored; a copy in it must not hide the rest
+        holds_copy = path.endswith("/") and any(rel.startswith(path) for rel in copies)
+        out += [(x, "") for x in (files_under(target, path) if holds_copy else [path]) if x not in copies]
+    return out
+
+
+def check_worktree(target, branch):
+    # explicit, because status.showUntrackedFiles=no hides them here and in `git worktree remove`
+    if git(target, "status", "--porcelain", "--untracked-files=normal"):
+        raise Stop(f"커밋하지 않은 변경이 있습니다: {target}")
+    current = git(target, "branch", "--show-current")
+    if current != branch:
+        raise Stop(f"{target} 가 {branch} 가 아니라 '{current}' 에 있습니다.")
+
+
+def run_checks(repo, target):
+    """Run the verify commands. Returns the report lines and the commands that failed."""
+    lines, failed = [f"## {repo['name']}", ""], []
+    for command in repo.get("verify") or []:
+        r = subprocess.run(command, shell=True, cwd=str(target), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = r.stdout.decode("utf-8", "replace").splitlines()
+        lines += [f"`{command}`: exit code {r.returncode}", ""]
+        if len(output) > CHECK_OUTPUT_LINES:
+            lines += [f"(last {CHECK_OUTPUT_LINES} of {len(output)} lines)", ""]
+        lines += ["    " + x for x in output[-CHECK_OUTPUT_LINES:]] + [""]
+        if r.returncode:
+            failed.append(f"{repo['name']}: {command}")
+    if not repo.get("verify"):
+        lines += ["No verify commands are configured.", ""]
+    return lines, failed
+
+
+def cmd_review(p, a):
+    """Collect what an independent reviewer may see: the plan, the diff and the check results."""
+    number, folder, row = p.item(a.number)
+    if row["status"] not in ("진행 중", "확인 대기"):
+        raise Stop(f"'진행 중'이나 '확인 대기'인 항목만 검토할 수 있습니다 (지금: {row['status']}).")
+    work = []
+    for repo in p.item_repos(row):
+        target = p.worktree(folder, repo)
+        if not target.exists():
+            raise Stop(f"작업 폴더가 없습니다: {target}")
+        check_worktree(target, p.branch(folder))
+        work.append((repo, target, p.base_ref(repo), git(target, "rev-parse", "HEAD")))
+    if all(git(target, "rev-list", "--count", f"{base}..{tip}") == "0" for _, target, base, tip in work):
+        raise Stop("검토할 커밋이 없습니다.")
+    plan = [line for heading, lines in sections((folder / "plan.en.md").read_text(encoding="utf-8"))
+            if heading not in IMPLEMENTATION_STORY for line in lines]
+    review = folder / "review"
+    if review.exists():
+        shutil.rmtree(review)
+    review.mkdir()
+    (review / "plan.md").write_text("\n".join(plan) + "\n", encoding="utf-8")
+    checks, failed = ["# Check results", ""], []
+    for repo, target, base, tip in work:
+        git(target, "diff", "--stat", "--patch", "--no-color", "--no-ext-diff", "--no-textconv",
+            f"--output={review / (repo['name'] + '.diff')}", f"{base}...{tip}")
+        lines, bad = run_checks(repo, target)
+        checks, failed = checks + lines, failed + bad
+    (review / "checks.md").write_text("\n".join(checks), encoding="utf-8")
+    (review / "commits.json").write_text(json.dumps({r["name"]: tip for r, _, _, tip in work}) + "\n", encoding="utf-8")
+    if failed:
+        raise Stop(f"검사가 실패했습니다. 고치고 커밋한 뒤 다시 실행하세요. 출력: {review / 'checks.md'}\n"
+                   + "\n".join("  " + x for x in failed))
+    print("검토 자료를 만들었습니다. 새 todo-flow:reviewer 에이전트에게 아래 내용만 그대로 넘기세요.\n")
+    print(f"Review input: {review}")
+    for repo, target, _, _ in work:
+        print(f"Worktree of {repo['name']}: {target}")
 
 
 def checkouts(p, folder, row, approved):
@@ -349,19 +562,15 @@ def checkouts(p, folder, row, approved):
     for repo in p.item_repos(row):
         path, target = p.repo_path(repo), p.worktree(folder, repo)
         if target.exists():
-            # explicit, because status.showUntrackedFiles=no hides them here and in `git worktree remove`
-            if git(target, "status", "--porcelain", "--untracked-files=normal"):
-                raise Stop(f"커밋하지 않은 변경이 있습니다: {target}")
-            current = git(target, "branch", "--show-current")
-            if current != branch:
-                raise Stop(f"{target} 가 {branch} 가 아니라 '{current}' 에 있습니다.")
-            at_risk += [(f"{repo['name']}:{x}", target / x) for x in ignored_files(target)]
+            check_worktree(target, branch)
+            at_risk += [(f"{repo['name']}:{x}", f"({target / x}){note}")
+                        for x, note in ignored_files(target, p.copies(repo))]
         if has_branch(path, branch):
             out.append((repo, path, target, git(path, "rev-parse", "refs/heads/" + branch)))
-    left = [(name, full) for name, full in at_risk if name not in approved]
+    left = [f"  {name}  {where}" for name, where in at_risk if name not in approved]
     if left:
         raise Stop("git에 없어서 지우면 되돌릴 수 없는 파일이 작업 폴더에 있습니다. 아무것도 지우지 않았습니다.\n"
-                   + "\n".join(f"  {name}  ({full})" for name, full in left)
+                   + "\n".join(left)
                    + "\n사용자에게 이 목록을 보여주고 지울지, 옮길지 물어보세요. 지우라고 한 것만 "
                    "--delete-ignored '<저장소>:<경로>' 로 하나씩 넘기세요.")
     return branch, out
@@ -422,12 +631,17 @@ def main():
     s.add_argument("--slug", required=True)
     s.add_argument("--size", choices=SIZES, default="보통")
     s.add_argument("--repo", action="append", default=[])
-    s = sub.add_parser("set", help="상태, 다음 할 일, 저장소 바꾸기")
+    s = sub.add_parser("set", help="상태, 다음 할 일, 저장소, 화면 변경 여부 바꾸기")
     s.add_argument("number", type=int)
     s.add_argument("--status", choices=STATUSES)
     s.add_argument("--next")
     s.add_argument("--repo", action="append", default=[], help="저장소 목록을 새로 정함, 시작 전에만 (여러 번 가능)")
+    s.add_argument("--screen", choices=list(SCREEN), help="화면이 바뀌는 일인지")
+    s.add_argument("--screen-unchecked", action="store_true",
+                   help="화면을 확인하지 못했지만 사용자가 직접 확인하겠다고 한 경우에만")
     s = sub.add_parser("start", help="브랜치와 작업 폴더 만들기")
+    s.add_argument("number", type=int)
+    s = sub.add_parser("review", help="검사를 실행하고 독립 검토에 줄 자료 만들기")
     s.add_argument("number", type=int)
     s = sub.add_parser("finish", help="합쳐진 항목 정리")
     s.add_argument("number", type=int)

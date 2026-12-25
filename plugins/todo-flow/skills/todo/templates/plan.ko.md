@@ -4,6 +4,7 @@
 크기: {{size}}
 저장소: {{repos}}
 브랜치: {{branch}}
+화면 변경: 미정
 먼저 끝나야 하는 TODO: 없음
 AI용 상세: [plan.en.md](plan.en.md)
 
@@ -24,3 +25,6 @@ AI용 상세: [plan.en.md](plan.en.md)
 - {{date}}: 등록
 
 ## 결과
+- 검사:
+- 독립 검토:
+- 화면 확인:

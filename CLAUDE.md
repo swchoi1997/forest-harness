@@ -8,7 +8,7 @@ Personal Claude Code harness, published as a plugin marketplace. Projects instal
 | `.claude-plugin/marketplace.json` | list of installable plugins |
 | `plugins/<plugin>/` | one plugin: `.claude-plugin/plugin.json`, plus `skills/`, `hooks/`, `agents/` as needed |
 | `tests/` | unittest suites for scripts and hooks |
-| `docs/plans/NNN-slug/` | `plan.en.md` (source of truth) + `plan.ko.md` (for the user) |
+| `docs/plans/NNN-slug/` | plans for this repo: `plan.en.md` (source of truth) + `plan.ko.md` (for the user). Git-ignored: local only, never committed |
 
 ## Adding a skill or plugin
 1. Decide where it goes. Same purpose as an existing plugin: add `plugins/<plugin>/skills/<skill>/SKILL.md`. Useful on its own: make a new plugin. Projects switch plugins on and off as a whole, so do not bundle unrelated things.

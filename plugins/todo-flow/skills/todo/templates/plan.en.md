@@ -4,6 +4,7 @@ Status: 대기
 Size: {{size}}
 Repos: {{repos}}
 Branch: {{branch}}
+Screen: undecided
 Depends on: none
 Korean summary: [plan.ko.md](plan.ko.md)
 
@@ -33,3 +34,6 @@ Why this is needed: the problem, what prompted it, the intended outcome.
 - {{date}}: created.
 
 ## Result
+- Checks:
+- Review:
+- Screen check:

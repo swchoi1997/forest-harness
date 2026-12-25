@@ -84,10 +84,16 @@ class ProjectCase(unittest.TestCase):
     def wt(self, item, repo="api"):
         return self.worktrees / "app" / item / repo
 
-    def started(self, slug="first", repo="api"):
-        self.todo("add", "--title", slug, "--slug", slug, "--repo", repo)
+    def configure(self, repo, **keys):
+        """Change keys of one repo in config.json."""
+        config = self.config()
+        next(r for r in config["repos"] if r["name"] == repo).update(keys)
+        (self.project / "TODO" / "config.json").write_text(json.dumps(config, ensure_ascii=False))
+
+    def started(self, slug="first", repo="api", size="보통", screen="없음"):
+        self.todo("add", "--title", slug, "--slug", slug, "--repo", repo, "--size", size)
         number = sorted(p.name for p in (self.project / "TODO" / "items").iterdir())[-1][:3]
-        self.todo("set", number, "--status", "계획 확인 중")
+        self.todo("set", number, "--status", "계획 확인 중", "--screen", screen)
         self.todo("start", number)
         return f"{number}-{slug}"
 
