@@ -1,0 +1,12 @@
+{
+  "name": "forest-harness",
+  "owner": { "name": "forest" },
+  "description": "Personal Claude Code harness: pick the plugins a project needs",
+  "plugins": [
+    {
+      "name": "todo-flow",
+      "source": "./plugins/todo-flow",
+      "description": "TODO workflow with ko/en plans, one branch and worktree per item, and a base-branch guard"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "todo-flow",
+  "description": "TODO workflow with ko/en plans, one branch and worktree per item, and a base-branch guard",
+  "author": { "name": "forest" },
+  "license": "MIT",
+  "keywords": ["todo", "workflow", "worktree", "planning"]
+}
